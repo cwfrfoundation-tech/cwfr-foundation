@@ -12,7 +12,16 @@ export function normalizeEmail(value) {
 }
 
 export function validEmail(value) {
-  return value.length <= 254 && /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/.test(value);
+  if (typeof value !== 'string' || value.length > 254) return false;
+  const parts = value.split('@');
+  if (parts.length !== 2) return false;
+  const [local, domain] = parts;
+  if (!local || local.length > 64 || !/^[a-zA-Z0-9!#$%&'*+\/=?^_`{|}~.-]+$/.test(local) ||
+      local.startsWith('.') || local.endsWith('.') || local.includes('..')) return false;
+  const labels = domain.split('.');
+  return labels.length >= 2 && labels.every(label =>
+    /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(label)
+  ) && /[a-zA-Z]/.test(labels[labels.length - 1]);
 }
 
 export function validateApplication(input, verifiedEmail) {
