@@ -2,7 +2,7 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import nodemailer from 'nodemailer';
 import { emailField, photoField, normalizeEmail, validEmail, validateApplication } from '../src/data/application-fields.mjs';
 
-const origin = 'https://www.charlesworkforce.org';
+const allowedOrigins = new Set(['https://www.charlesworkforce.org', 'https://charlesworkforce.org']);
 const sender = 'cwfrfoundation@gmail.com';
 const base = 'app1ixGUs4jrxEBpo';
 const table = 'tblUX1lEjyUtvwF6l';
@@ -10,6 +10,19 @@ const cookieName = '__Host-cwfr-application';
 const emailRequests = new Map();
 const fullNameField = 'fldCxk2Cnxa1ZDvIw';
 const websiteSubmittedField = 'fldFQVjNr59XOb8wb';
+const preserveOnRepeat = new Set([
+  'fldxLZJAPS5QFTax2', // Applicant age and guardian consent acknowledgement
+  'fldllPUYSK7aWD3bz', // Applicant acknowledgement
+  'fldO10YtGI2RpLWiz', // Applicant electronic signature
+  'fldFtQrriVpc8JFDO', // Applicant signature date
+  'flduHwUCgs3LlYiAz', // Parent/guardian full name
+  'fldhx6OKEMaEEqT1D', // Parent/guardian phone
+  'fldNDXPcDXRDDVk4b', // Parent/guardian relationship
+  'fldnJ9IftEGLaZSlW', // Parent/guardian email
+  'fldHHzalKRqlnDlIC', // Parent/guardian consent
+  'fldCFg1MSaij5OA24', // Parent/guardian electronic signature
+  'fldOhv4ECHyZKbS30', // Parent/guardian signature date
+]);
 
 function sign(email, purpose, minutes) {
   const payload = Buffer.from(JSON.stringify({ email, purpose, expires: Date.now() + minutes * 60_000 })).toString('base64url');
@@ -64,6 +77,23 @@ function write(url, method, body) {
   return airtable(url, { method, body: JSON.stringify(body) });
 }
 
+function createMailer() {
+  return nodemailer.createTransport({
+    host: 'smtp.gmail.com', port: 465, secure: true,
+    auth: { user: sender, pass: process.env.CWFR_GMAIL_APP_PASSWORD.replace(/\s/g, '') },
+    connectionTimeout: 8000, greetingTimeout: 8000, socketTimeout: 10000,
+  });
+}
+
+async function sendStaffAlert(recordId, returningApplicant) {
+  await createMailer().sendMail({
+    from: sender,
+    to: sender,
+    subject: returningApplicant ? 'CWFR application updated' : 'New CWFR application received',
+    text: `A CWFR application was ${returningApplicant ? 'updated' : 'submitted'} in Airtable.\n\nRecord ID: ${recordId}\n\nOpen the CWFR Youth Applications table to review it.`,
+  });
+}
+
 function readPhoto(file) {
   if (!file || typeof file.contents !== 'string' || file.contents.length > 3_600_000 ||
     !/^[a-zA-Z0-9+/]+={0,2}$/.test(file.contents)) return null;
@@ -83,7 +113,7 @@ function readPhoto(file) {
 
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
-  if (req.method !== 'POST' || req.headers.origin !== origin) return res.status(405).json({ error: 'Request unavailable.' });
+  if (req.method !== 'POST' || !allowedOrigins.has(req.headers.origin)) return res.status(405).json({ error: 'Request unavailable.' });
   if (!process.env.AIRTABLE_API_TOKEN || !process.env.CWFR_GMAIL_APP_PASSWORD) {
     return res.status(503).json({ error: 'Online applications are temporarily unavailable.' });
   }
@@ -102,13 +132,8 @@ export default async function handler(req, res) {
       }
       emailRequests.set(email, now + 60_000);
       emailRequests.set(ip, now + 60_000);
-      const link = origin + '/apply#verify=' + sign(email, 'verify', 15);
-      const smtp = nodemailer.createTransport({
-        host: 'smtp.gmail.com', port: 465, secure: true,
-        auth: { user: sender, pass: process.env.CWFR_GMAIL_APP_PASSWORD.replace(/\s/g, '') },
-        connectionTimeout: 8000, greetingTimeout: 8000, socketTimeout: 10000,
-      });
-      await smtp.sendMail({
+      const link = 'https://www.charlesworkforce.org/apply#verify=' + sign(email, 'verify', 15);
+      await createMailer().sendMail({
         from: sender, to: email, subject: 'Verify your CWFR application email',
         text: 'Open this link within 15 minutes to continue your CWFR application:\n\n' + link + '\n\nIf you did not request this link, you can ignore this email.',
       });
@@ -134,6 +159,7 @@ export default async function handler(req, res) {
 
     let { record, ambiguous } = await findRecord(email);
     if (ambiguous) return res.status(409).json({ error: 'CWFR needs to review this application. Please contact the foundation.' });
+    const returningApplicant = Boolean(record);
     const photo = readPhoto(body.photo);
     if ((body.photo && !photo) || (!record?.fields[photoField]?.length && !photo)) {
       return res.status(400).json({ error: 'Choose a clear JPEG or PNG participant photo.' });
@@ -149,9 +175,13 @@ export default async function handler(req, res) {
     if (photo && !record.fields?.[photoField]?.some(attachment => attachment.filename === photo.filename)) {
       await write('https://content.airtable.com/v0/' + base + '/' + record.id + '/' + photoField + '/uploadAttachment', 'POST', photo);
     }
+    if (returningApplicant) {
+      for (const fieldId of preserveOnRepeat) delete values[fieldId];
+    }
     if (!record.fields?.[fullNameField]) values[websiteSubmittedField] = true;
     await write(recordsUrl + '/' + record.id, 'PATCH', { fields: values });
-    return res.status(200).json({ saved: true });
+    await sendStaffAlert(record.id, returningApplicant);
+    return res.status(200).json({ saved: true, updated: returningApplicant });
   } catch (error) {
     console.error('CWFR application request failed', error instanceof Error ? error.name : 'Error');
     return res.status(503).json({ error: 'We could not complete the request. Please try again.' });
