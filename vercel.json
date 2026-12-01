@@ -1,4 +1,9 @@
 {
+  "functions": {
+    "api/application.js": {
+      "includeFiles": "src/data/application.json"
+    }
+  },
   "rewrites": [
     {
       "source": "/((?!api/).*)",
